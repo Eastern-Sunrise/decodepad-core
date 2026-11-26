@@ -3,7 +3,9 @@ import zlib from 'node:zlib';
 
 const html = fs.readFileSync(process.argv[2], 'utf8');
 // accepts the page (index.html) or the published engine file (b64core.js)
-const core = process.argv[2].endsWith('.js') ? html : html.match(/<script id="core">([\s\S]*?)<\/script>/)[1];
+const core = process.argv[2].endsWith('.js')
+  ? html
+  : html.match(/<script id="core">([\s\S]*?)<\/script>/)[1];
 new Function(core)();
 const C = globalThis.B64Core;
 const te = new TextEncoder();

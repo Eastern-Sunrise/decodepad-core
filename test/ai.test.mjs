@@ -4,7 +4,11 @@ import zlib from 'node:zlib';
 
 const html = fs.readFileSync(process.argv[2], 'utf8');
 // accepts the page (index.html) or the published engine file (b64core.js)
-new Function(process.argv[2].endsWith('.js') ? html : html.match(/<script id="core">([\s\S]*?)<\/script>/)[1])();
+new Function(
+  process.argv[2].endsWith('.js')
+    ? html
+    : html.match(/<script id="core">([\s\S]*?)<\/script>/)[1]
+)();
 const C = globalThis.B64Core;
 const b64 = (s) => Buffer.from(s).toString('base64');
 let fail = 0;

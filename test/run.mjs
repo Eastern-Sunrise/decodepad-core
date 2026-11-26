@@ -1,5 +1,5 @@
 // Runs the prototype's decoding-engine tests against an HTML file that contains <script id="core">.
-// Usage: node scripts/test-prototype/run.mjs [path/to/index.html]   (default: docs/prototype/index.html)
+// Usage: node test/run.mjs [path/to/b64core.js or a page with <script id="core">]   (default: b64core.js)
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';

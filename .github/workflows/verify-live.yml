@@ -1,0 +1,15 @@
+name: verify-live
+# Checks every day that https://decodepad.com/ serves exactly the engine in this repository.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node verify-live.mjs

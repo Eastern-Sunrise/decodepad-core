@@ -1,0 +1,14 @@
+{
+  "name": "decodepad-core",
+  "version": "1.0.0",
+  "description": "The Base64 decoding, diagnosis and repair engine that runs in the DecodePad page.",
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://decodepad.com/privacy-and-security",
+  "repository": { "type": "git", "url": "https://github.com/Eastern-Sunrise/decodepad-core.git" },
+  "scripts": {
+    "test": "node test/run.mjs",
+    "verify-live": "node verify-live.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

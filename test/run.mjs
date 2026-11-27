@@ -12,6 +12,7 @@ for (const [name, args] of [
   ['core', [html]],
   ['ai', [html, tmp]],
   ['checks', [html]],
+  ['limits', [html]],
 ]) {
   const out = execFileSync(
     process.execPath,

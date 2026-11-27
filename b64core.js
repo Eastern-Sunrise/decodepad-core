@@ -3,6 +3,8 @@
 'use strict';
 const te = new TextEncoder();
 const MAX_DEPTH = 10;
+// Resource limits (docs/design.md §11.7). maxOutput is the total decompressed size across all layers of one decode.
+const LIMITS = { maxDepth: MAX_DEPTH, maxOutput: 64 * 1048576, timeoutMs: 15000, maxFile: 64 * 1048576 };
 
 /* ---------- byte helpers ---------- */
 function b64ToBytes(b64) {
@@ -52,10 +54,25 @@ function fmtBytes(n) {
   if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
   return (n / 1048576).toFixed(1) + ' MB';
 }
-async function inflate(bytes, format) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+// Streams the decompressed output and stops when the budget runs out (budget.cut = true for this call).
+// A corrupt stream still throws, exactly as before; only our own limit returns a partial result.
+async function inflate(bytes, format, budget = newBudget()) {
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format)).getReader();
+  const chunks = []; let n = 0; budget.cut = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (n + value.length > budget.left) { chunks.push(value.subarray(0, Math.max(0, budget.left - n))); n = budget.left; budget.cut = true; break; }
+      chunks.push(value); n += value.length;
+    }
+  } finally { if (budget.cut) await reader.cancel().catch(() => { }); }
+  budget.left -= n;
+  return concat(chunks);
 }
+const fmtLimit = n => n % 1048576 === 0 ? `${n / 1048576} MB` : fmtBytes(n);
+const STOP_NOTE = limit => `Decompression stopped at ${fmtLimit(limit)} — possible decompression bomb; the output is incomplete`;
+const newBudget = (limit = LIMITS.maxOutput) => ({ left: limit, limit });
 
 /* ---------- magic bytes ---------- */
 const at = (b, off, sig) => sig.every((v, i) => b[off + i] === v);
@@ -375,16 +392,22 @@ async function analyzeBytes(bytes, opts, layers, depth) {
   const magic = sniff(bytes);
   if (magic && (magic.id === 'gzip' || magic.id === 'zlib') && opts.peel && depth < MAX_DEPTH) {
     try {
-      const out = await inflate(bytes, magic.id === 'gzip' ? 'gzip' : 'deflate');
+      const out = await inflate(bytes, magic.id === 'gzip' ? 'gzip' : 'deflate', opts.budget);
+      if (opts.budget && opts.budget.cut) return truncatedLayer(magic.id, bytes, out, opts, layers, depth);
       layers.push({ label: magic.id, detail: `${fmtBytes(bytes.length)} → ${fmtBytes(out.length)}`, bytes: out });
       return analyzeBytes(out, opts, layers, depth + 1);
     } catch { /* keep as binary */ }
   }
   if (magic && !opts.charset) return { type: 'binary', bytes, magic, diag: magic.kind === 'binary' || magic.kind === 'archive' ? binaryDiag(bytes) : null };
   const det = detectText(bytes, opts.charset);
-  if (!det.isText && opts.peel && depth < MAX_DEPTH && bytes.length >= 8) {
+  if (!det.isText && opts.peel && depth < MAX_DEPTH && bytes.length >= 8 && (!opts.budget || opts.budget.left > 0)) {
     try { // SAML HTTP-Redirect binding & others use raw DEFLATE (no header)
-      const out = await inflate(bytes, 'deflate-raw');
+      const out = await inflate(bytes, 'deflate-raw', opts.budget);
+      if (opts.budget && opts.budget.cut) {
+        if (isReadable(out.subarray(0, 4096), 4)) return truncatedLayer('raw DEFLATE', bytes, out, opts, layers, depth);
+        opts.budget.left += out.length; opts.budget.cut = false;  // a trial on random bytes: give the budget back
+        throw new Error('not deflate');
+      }
       if (utf8Strict(out) !== null && isReadable(out, 4)) { layers.push({ label: 'raw DEFLATE', detail: `${fmtBytes(bytes.length)} → ${fmtBytes(out.length)}`, bytes: out }); return analyzeBytes(out, opts, layers, depth + 1); }
     } catch { }
   }
@@ -397,6 +420,21 @@ async function analyzeBytes(bytes, opts, layers, depth) {
     }
   }
   return classifyText(det.text, det, bytes);
+}
+async function truncatedLayer(label, src, out, opts, layers, depth) {
+  layers.push({ label, detail: `${fmtBytes(src.length)} → ${fmtBytes(out.length)} (stopped)`, bytes: out, notes: [STOP_NOTE(opts.budget.limit)] });
+  const f = await analyzeBytes(out, { ...opts, peel: false }, layers, depth + 1);
+  f.truncated = true;
+  return f;
+}
+// Facts about a decoded file, identified from its content.
+function fileInfo(bytes, magic = sniff(bytes)) {
+  const first = Array.from(bytes.subarray(0, 16), b => b.toString(16).padStart(2, '0')).join(' ');
+  return { label: magic ? magic.label : 'Unknown binary data', mime: magic ? magic.mime : 'application/octet-stream', ext: magic ? magic.ext : 'bin', kind: magic ? magic.kind : 'binary', size: bytes.length, firstBytes: first, identified: !!magic, entropy: +entropy(bytes).toFixed(2) };
+}
+// Treat a set of bytes as the end result (used when the user stops at a layer): no further peeling.
+async function inspectBytes(bytes, opts = {}) {
+  return analyzeBytes(bytes, { charset: opts.charset || '', lines: 'off', peel: false, budget: newBudget() }, [], MAX_DEPTH);
 }
 function prepare(raw) {
   const notes = []; let s = raw.trim(); let offset = raw.length - raw.trimStart().length; let mime = null;
@@ -456,6 +494,7 @@ async function decodeSingle(str, opts, preNotes = [], mime = null, prep = null) 
   const layers = [{ label: c.alphabet === 'url' ? 'Base64URL' : 'Base64', bytes: c.bytes, detail: fmtBytes(c.bytes.length) }];
   const final = await analyzeBytes(c.bytes, opts, layers, 0);
   const res = { mode: 'single', layers, final, notes: [...preNotes, ...c.notes], warnings: [], alts: [], src: str };
+  if (final.truncated) { res.truncated = true; res.truncLimit = opts.budget.limit; res.notes.push(STOP_NOTE(opts.budget.limit)); }
   if (mime && final.type === 'binary' && final.magic && final.magic.mime !== mime && !(mime === 'image/jpg' && final.magic.id === 'jpg'))
     res.warnings.push(`The data URI says ${mime}, but the bytes are actually ${final.magic.label}.`);
   if (mime && final.type === 'binary' && !final.magic && /^image\//.test(mime)) res.warnings.push(`The data URI says ${mime}, but the bytes don't match any known image format. The image may be corrupted.`);
@@ -572,7 +611,7 @@ async function decodeMimeWords(s, opts) {
 
 async function decodeSmart(raw, opts = {}) {
   const t0 = (G.performance || Date).now();
-  const r = await _decode(raw, { charset: opts.charset || '', lines: opts.lines || 'auto', peel: opts.peel !== false });
+  const r = await _decode(raw, { charset: opts.charset || '', lines: opts.lines || 'auto', peel: opts.peel !== false, budget: newBudget(opts.maxOutput || LIMITS.maxOutput) });
   r.ms = (G.performance || Date).now() - t0;
   r.inputLen = raw.length;
   return r;
@@ -962,8 +1001,8 @@ async function smartRepair(raw) {
   return { ok: true, cleaned: s, steps, speculative };
 }
 // "Archaeology" for results that are still unreadable: try other codec chains on the original input.
-async function deepUnwrap(input) {
-  const t = input.trim(), tries = [];
+async function deepUnwrap(input, opts = {}) {
+  const t = input.trim(), tries = [], budget = newBudget(opts.maxOutput || LIMITS.maxOutput);
   const readable = b => b && (sniff(b) || (utf8Strict(b) !== null && !textStats(utf8Strict(b)).bad && b.length >= 3));
   const rot13 = x => x.replace(/[A-Za-z]/g, ch => String.fromCharCode((ch <= 'Z' ? 90 : 122) >= (ch = ch.charCodeAt(0) + 13) ? ch : ch - 26));
   const chains = [
@@ -972,14 +1011,16 @@ async function deepUnwrap(input) {
     ['URL decode → Base64', () => { const u = decodeURIComponent(t); const c = cleanB64(u); return u !== t && c.ok ? c.bytes : null; }],
     ['Reversed string → Base64', () => { const c = cleanB64([...t].reverse().join('')); return c.ok ? c.bytes : null; }],
     ['ROT13 → Base64', () => { const c = cleanB64(rot13(t)); return c.ok ? c.bytes : null; }],
-    ['Base64 → raw DEFLATE', async () => { const c = cleanB64(t); return c.ok ? await inflate(c.bytes, 'deflate-raw') : null; }],
+    ['Base64 → raw DEFLATE', async () => { const c = cleanB64(t); return c.ok ? await inflate(c.bytes, 'deflate-raw', budget) : null; }],
   ];
   for (const [name, fn] of chains) {
     let b = null; try { b = await fn(); } catch { }
     tries.push(name);
     if (readable(b)) {
-      const r = await decodeSmart(bytesToB64(b), { peel: true });
-      return { ok: true, path: name, tried: tries, result: r, text: r.final && r.final.text != null ? r.final.text : null, label: r.final ? typeLabel(r.final) : '' };
+      const cut = !!budget.cut;
+      const r = await decodeSmart(bytesToB64(b), { peel: true, maxOutput: Math.max(1, budget.left) });
+      const truncated = cut || !!r.truncated;
+      return { ok: true, path: name, tried: tries, result: r, text: r.final && r.final.text != null ? r.final.text : null, label: r.final ? typeLabel(r.final) : '', truncated, note: truncated ? STOP_NOTE(budget.limit) : null };
     }
   }
   return { ok: false, tried: tries };
@@ -1071,9 +1112,10 @@ function checks(r, ctx = {}) {
     }
   }
   if (f.type === 'json') add('format', 'pass', 'Valid JSON');
-  else if (f.magic) add('format', 'pass', `${f.magic.label} — file signature matches`, 'Identified from the content (magic bytes), not a file name');
+  else if (f.magic) add('format', 'pass', `${f.magic.label} — file signature matches`, `${f.magic.mime} · identified from the content (magic bytes), not a file name`);
   else if (f.type === 'binary') add('format', 'warn', 'Unknown binary data — no known file signature');
   for (const w of r.warnings || []) add('warning', 'warn', w);
+  if (r.truncated || f.truncated) { add('truncated', 'warn', `Decompression stopped at ${fmtLimit(r.truncLimit || LIMITS.maxOutput)} — possible decompression bomb`, 'The output shown is incomplete'); raise('guess'); }
   if (r.maybePlain) { add('plain', 'warn', 'This may be plain text, not Base64'); raise('guess'); }
   if (r.ambiguous) { add('ambiguous', 'warn', 'Also valid as another format — check the alternatives'); raise('guess'); }
   if (ctx.repaired) { add('repair', 'fixed', 'Smart repair applied', (ctx.repairSteps || []).join(' · ')); raise('repaired'); }
@@ -1081,5 +1123,18 @@ function checks(r, ctx = {}) {
   for (const a of r.alts || []) if (a.text) candidates.unshift({ format: a.codec, text: a.text });
   return { status, items, candidates };
 }
-G.B64Core = { checks, strictDecode, decodeSmart, cleanB64, detectText, sniff, entropy, parseJWT, verifyJWT, encodeBytes, textToBytes, bytesToB64, b64ToBytes, hexToBytes, fmtBytes, csName, typeLabel, utf8, utf8Strict, inflate, scanSecrets, redact, buildAISummary, localExplain, codeSnippets, extractEntities, securityCheck, humanSummary, smartRepair, deepUnwrap };
+G.B64Core = { LIMITS, fileInfo, inspectBytes, checks, strictDecode, decodeSmart, cleanB64, detectText, sniff, entropy, parseJWT, verifyJWT, encodeBytes, textToBytes, bytesToB64, b64ToBytes, hexToBytes, fmtBytes, csName, typeLabel, utf8, utf8Strict, inflate, scanSecrets, redact, buildAISummary, localExplain, codeSnippets, extractEntities, securityCheck, humanSummary, smartRepair, deepUnwrap };
+// Web Worker entry: the page starts this same script as a Worker and sends {id, op, input, opts}
+// (op: decodeSmart by default, or deepUnwrap / inspectBytes).
+if (typeof WorkerGlobalScope !== 'undefined' && G instanceof WorkerGlobalScope) {
+  G.onmessage = async e => {
+    const { id, op, input, opts } = e.data || {};
+    try {
+      const r = op === 'deepUnwrap' ? await deepUnwrap(input, opts || {}) : op === 'inspectBytes' ? await inspectBytes(input, opts || {}) : await decodeSmart(input, opts || {});
+      const bufs = new Set();
+      (function walk(v, d) { if (!v || typeof v !== 'object' || d > 6) return; if (ArrayBuffer.isView(v)) { if (v.buffer instanceof ArrayBuffer) bufs.add(v.buffer); return; } for (const k in v) walk(v[k], d + 1); })(r, 0);
+      G.postMessage({ id, r }, [...bufs]);
+    } catch (err) { G.postMessage({ id, error: String((err && err.message) || err) }); }
+  };
+}
 })(typeof window !== 'undefined' ? window : globalThis);

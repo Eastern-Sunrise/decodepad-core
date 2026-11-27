@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright 1.49 system deps
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
